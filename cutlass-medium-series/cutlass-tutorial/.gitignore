@@ -1,0 +1,25 @@
+# Build outputs
+*.o
+*.so
+*.a
+*.out
+build/
+cmake-build-*/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Jupyter
+.ipynb_checkpoints/
+*.nbconvert/
+
+# CUTLASS (cloned locally during dev, not committed)
+cutlass/
+
+# Editor
+.vscode/
+.idea/
+*.swp

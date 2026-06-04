@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>CUTLASS — Between cuBLAS and Raw CUDA</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css">
+<style>
+  body { font-family: Georgia, serif; max-width: 740px; margin: 40px auto; line-height: 1.7; color: #222; padding: 0 20px; }
+  h1 { font-size: 2em; line-height: 1.2; margin-bottom: 0.3em; }
+  h2 { font-size: 1.35em; margin-top: 2em; }
+  hr { border: none; border-top: 1px solid #ddd; margin: 2em 0; }
+  code { background: #f4f4f4; padding: 2px 5px; border-radius: 3px; font-size: 0.92em; font-family: "Courier New", monospace; }
+  pre { background: #f8f8f8; border: 1px solid #e1e4e8; padding: 16px; border-radius: 6px; overflow-x: auto; font-size: 0.88em; line-height: 1.5; }
+  pre code { background: none; padding: 0; font-size: inherit; }
+  table { border-collapse: collapse; width: 100%; margin: 1.2em 0; font-size: 0.95em; }
+  th, td { border: 1px solid #ccc; padding: 8px 12px; text-align: left; }
+  th { background: #f0f4f8; font-weight: bold; }
+  img.formula { display: block; margin: 1.2em auto; max-width: 100%; }
+  img.gif { display: block; margin: 1.5em auto; max-width: 100%; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.10); }
+  em { color: #555; }
+  ul, ol { padding-left: 1.5em; }
+  li { margin-bottom: 0.4em; }
+  .caption { text-align: center; font-size: 0.85em; color: #777; margin-top: -1em; margin-bottom: 1.5em; }
+  .aside { background: #f6f8fa; border-left: 3px solid #d0d7de; padding: 10px 14px; margin: 1.2em 0; border-radius: 0 4px 4px 0; font-size: 0.92em; color: #555; }
+  blockquote { border-left: 3px solid #ccc; margin: 1em 0; padding-left: 1em; color: #555; }
+</style>
+</head>
+<body>
+
+<h1>CUTLASS — Between cuBLAS and Raw CUDA</h1>
+<hr>
+
+<p>When you need matrix multiply on a GPU, your options sit on a spectrum. At one end: a high-level library like <strong>cuBLAS</strong> — fast, battle-tested, fixed API. You call it, it runs, you can't see inside. At the other end: a hand-written <strong>CUDA kernel</strong> — full control, every optimization your responsibility, every line of index arithmetic written by you. In between sits <strong>CUTLASS</strong>: a framework that lets you compose a high-performance kernel from typed building blocks, with the compiler doing the heavy lifting.</p>
+
+<p>This article explains why that middle ground exists and what CUTLASS actually is. By the end you'll understand:</p>
+<ul>
+  <li>Why matrix multiply is hard to write well on a GPU, and where the performance gap comes from</li>
+  <li>Where CUTLASS sits relative to cuBLAS and raw CUDA, and when to reach for it</li>
+  <li>How CUTLASS maps onto GPU memory levels — the model that makes each abstraction click</li>
+</ul>
+
+<hr>
+
+<h2>What's a GEMM?</h2>
+
+<p>GEMM stands for <strong>GE</strong>neral <strong>M</strong>atrix <strong>M</strong>ultiply:</p>
+
+<img class="formula" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/formula_gemm.png" alt="C = α · A × B + β · C">
+
+<p>A is M × K, B is K × N, C is M × N. Each output element of C is the dot product of one row of A with one column of B — K multiply-adds. The animation makes it concrete:</p>
+
+<img class="gif" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/matmul.gif" alt="Matrix multiply animation">
+
+<p>Total work: 2·M·N·K floating-point operations — K multiply-adds per output element, M×N elements total, two ops each — the number behind every TFLOP/s figure you'll see. For this series: α=1, β=0 — just C = A × B.</p>
+
+<hr>
+
+<h2>Why GEMM is everywhere</h2>
+
+<p>Matrix multiply has a dedicated name because every major numerical library — BLAS, cuBLAS, MKL — organizes around it as the fundamental primitive. Look closely and <strong>most of deep learning is GEMM in disguise</strong>:</p>
+<ul>
+  <li>A fully-connected layer? GEMM (activations × weights).</li>
+  <li>A convolutional layer? Typically lowered to GEMM via <code>im2col</code>.</li>
+  <li>Attention in a transformer? Three GEMMs for Q, K, V projections, two more for the attention scores.</li>
+</ul>
+
+<p>If you optimize GEMM, you have optimized a massive fraction of modern ML inference and training. This is why NVIDIA has entire teams dedicated to it — and why CUTLASS exists.</p>
+
+<hr>
+
+<h2>The naive kernel leaves 99% of hardware idle</h2>
+
+<p>The simplest GPU implementation assigns one thread to each output element. On a GPU, threads are grouped into blocks — <code>blockIdx</code> identifies which block a thread belongs to, <code>threadIdx</code> its position within that block. Together they map every thread to one <code>(row, col)</code> of C:</p>
+
+<pre><code class="language-cpp">__global__ void naive_gemm(const float* A, const float* B, float* C,
+                            int M, int N, int K) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M || col >= N) return;
+    float acc = 0.0f;
+    for (int k = 0; k &lt; K; ++k)
+        acc += A[row * K + k] * B[k * N + col];
+    C[row * N + col] = acc;
+}</code></pre>
+
+<p>It works. Parallel — all M×N threads running simultaneously across the GPU's cores. Here is what it benchmarks on a T4 (Colab free tier) for <code>M=N=K=4096</code>:</p>
+
+<p><em>Peak</em> is the maximum TFLOP/s the hardware can theoretically deliver — perfect pipelining, no memory stalls. A T4 does about 8 TFLOP/s of FP32. Kernels are measured as a fraction of that ceiling.</p>
+
+<img class="formula" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/table_benchmark.png" alt="Benchmark: Naive CUDA kernel vs cuBLAS — time, TFLOP/s, % of peak">
+<p><em>T4 (SM75), M=N=K=4096, FP32 SGEMM. Approximate — run the setup notebook for your exact numbers.</em></p>
+
+<p>The naive kernel is <strong>75× slower</strong> than cuBLAS and claims under 1% of peak. Something is very wrong.</p>
+
+<blockquote><em>(cuBLAS is NVIDIA's hand-optimized matrix library — the production baseline. T4 is the GPU available on Colab's free tier, used here as the benchmark target throughout this series.)</em></blockquote>
+<blockquote><em>Want to run this and see your GPU's numbers? The setup notebook runs both kernels and prints TFLOP/s — link at the end of this part.</em></blockquote>
+
+<hr>
+
+<h2>Why it is slow: threads don't share</h2>
+
+<p>For <code>M=N=K=4096</code> there are M×N = 16,777,216 threads — one per output element. Each thread works independently:</p>
+<ol>
+  <li>Load its row of A from global memory — K floats</li>
+  <li>Load its column of B from global memory — K floats</li>
+  <li>Accumulate the dot product — K multiply-adds</li>
+  <li>Write one result to C</li>
+</ol>
+
+<img class="gif" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/naive.gif" alt="Naive kernel animation — threads re-fetching independently">
+<p class="caption">The animation steps through threads one at a time for clarity — in reality all M×N threads fire simultaneously.</p>
+
+<p><strong>The problem: shared data, no shared loads.</strong> Thread (0,0) and Thread (0,1) both need row 0 of A — each fetches it independently from global memory. Row 0 gets loaded N = 4096 times. Every row of A is loaded N times. Every column of B is loaded M times.</p>
+
+<p><strong>Total global memory traffic</strong> — measured in bytes moved, not bytes stored:</p>
+
+<img class="formula" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/formula_traffic.png" alt="Data moved = M · N · 2K · 4 bytes ≈ 549 GB">
+
+<p>Compare that to the actual data:</p>
+
+<img class="formula" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/table_data_comparison.png" alt="Data comparison: actual data size vs naive kernel memory traffic">
+
+<p>2800× more data than the problem requires.</p>
+
+<p><strong>Why caches don't rescue it.</strong> T4 has L1 (32 KB per SM) and L2 (4 MB). A alone is 64 MB — it evicts before any reuse lands. Within a single warp, hardware can broadcast one VRAM address to all 32 threads requesting it simultaneously. But threads across warps re-fetch independently. The 549 GB figure holds in practice.</p>
+
+<p>That redundancy is the whole problem. The fix — <strong>tiling</strong> — loads each value once into fast on-chip shared memory and lets every thread in a block reuse it.</p>
+
+<hr>
+
+<h2>The memory hierarchy</h2>
+
+<p>GPU memory is layered. Every level trades size for speed:</p>
+
+<img class="formula" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/table_memory_hierarchy.png" alt="GPU memory hierarchy: HBM, L2, shared memory, registers — bandwidth and capacity">
+<blockquote><em>Bandwidth figures are approximate, based on A100 (SM80). T4 and other GPUs have lower absolute bandwidth at each tier — the relative ordering holds.</em></blockquote>
+
+<p>Each step down is roughly 10× smaller but 10× faster. <strong>The naive kernel touches only HBM.</strong> That is the root cause of the 2800× data waste above.</p>
+
+<p>Tiling climbs this hierarchy — loading a block of A and B into shared memory once, letting all threads in that block reuse it, then moving to the next block. Everything in this series is about doing that efficiently.</p>
+
+<p>CUTLASS's template hierarchy maps directly onto memory levels — each abstraction owns one tier.</p>
+
+<p>The class names below will look unfamiliar — that's expected. Think of this as a map, not a glossary. Each row is one article.</p>
+
+<img class="formula" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/table_cutlass_hierarchy.png" alt="CUTLASS abstraction hierarchy mapped to GPU memory levels">
+
+<p>This series is that table, expanded into five articles.</p>
+
+<hr>
+
+<h2>Tiling in raw CUDA: it works, but at a cost</h2>
+
+<p>The GPU has a small, fast, on-chip scratchpad called <strong>shared memory</strong> — roughly 48–164 KB per <strong>thread block</strong> (a group of up to 1024 threads that run together on the same SM and share data). Tiling uses it: instead of each thread independently fetching from VRAM, the whole block cooperates — load a tile of A and a tile of B into shared memory once, let every thread reuse it, then advance to the next tile.</p>
+
+<p><strong>Why tiling cuts bandwidth.</strong> With a tile of size T, each float in A is loaded N/T times instead of N — a T× reduction in memory traffic:</p>
+
+<img class="formula" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/table_tiling.png" alt="Tiling effect on memory traffic: data moved vs tile size">
+
+<p>Partial sums accumulate in <strong>registers</strong> — each thread owns a <code>float acc</code> that persists across K-tile steps. Only the final result is written back to VRAM.</p>
+
+<p><strong>A note on the diagrams.</strong> Both GIFs use the same two-row layout: the top shows the <em>logical</em> view — matrices as 2D grids as you'd write on paper. The VRAM row below shows how those same values sit in memory.</p>
+
+<p>Two layouts appear in the diagrams:</p>
+<ul>
+  <li><strong>Row-major</strong> (A and C): elements in the same row are adjacent in memory. Stride equals one row width.</li>
+  <li><strong>Column-major</strong> (B): elements in the same <em>column</em> are adjacent. This ensures B's column vectors — which each thread reads in full — are contiguous in memory, enabling a single coalesced load.</li>
+</ul>
+<p>CUTLASS makes this explicit in the type declaration: <code>cutlass::layout::RowMajor</code> and <code>cutlass::layout::ColumnMajor</code>.</p>
+
+<img class="gif" src="https://raw.githubusercontent.com/Nitin-x2a/cutlass-tutorial/main/assets/article1/tiled.gif" alt="Tiled kernel animation — shared memory reuse">
+
+<p>The full listing runs about 120 lines. Every line falls into one of five steps:</p>
+
+<pre><code class="language-cpp">Load tile of A into shared memory
+Load tile of B into shared memory
+__syncthreads()              ← wait for all loads before computing
+Accumulate dot product from shared memory
+__syncthreads()              ← done with this tile before overwriting it
+Advance to next tile, repeat</code></pre>
+
+<p>Three things make the real implementation harder than this sketch:</p>
+<ul>
+  <li><strong>Boundary guards</strong> — tile sizes rarely divide M, N, K evenly. Every load needs an in-bounds check.</li>
+  <li><strong>Vectorized loads</strong> — to saturate memory bandwidth, loads should be 128-bit (<code>float4</code>) rather than one float at a time.</li>
+  <li><strong>Bank conflict padding</strong> — shared memory has 32 banks. Load the wrong stride and all 32 threads in a warp serialize. Adding one padding column (<code>+1</code> to the row width) eliminates it.</li>
+</ul>
+
+<p>I spent three days writing that version: shared memory tiles, cooperative loads, manual double buffering. Day one: get the tiling logic right. Day two: fix the bank conflicts. Day three: six hours chasing a <code>__syncthreads()</code> in the wrong place that produced silently wrong output on certain matrix sizes and correct output on others.</p>
+
+<p>It worked. About 120 lines of dense index arithmetic. Nobody wanted to read it — including me, six weeks later. At production scale, that story gets worse.</p>
+
+<hr>
+
+<h2>What CUTLASS is</h2>
+
+<p>CUTLASS is not a black-box library with a runtime API. It's a <strong>framework of composable C++ templates</strong>.</p>
+
+<p>You declare what you want — element types, tile sizes, memory layouts, compute instructions — and CUTLASS generates an optimized kernel at compile time. It sits in the space between cuBLAS (black box, high performance, fixed API) and raw CUDA (full control, everything manual).</p>
+
+<p>Reach for CUTLASS over cuBLAS when you need:</p>
+<ul>
+  <li>A custom epilogue — GEMM + activation + bias fused in one kernel.</li>
+  <li>A non-standard data type.</li>
+  <li>A tile shape tuned to a specific problem size.</li>
+  <li>Visibility into what the kernel is doing, not just the result.</li>
+</ul>
+
+<p><strong>Why does CUTLASS look like this?</strong> CUTLASS uses C++ template metaprogramming. When you write <code>using CollectiveMainloop = ...</code>, you are not calling a function — you are declaring a <em>type</em>. The compiler instantiates the full kernel from that type at compile time. No runtime dispatch. No virtual functions. No configuration parsed at launch. Changing a tile size means recompiling — and in exchange you get a fully unrolled, specialized kernel with zero host overhead.</p>
+
+<p>The class names (<code>CollectiveMma</code>, <code>TiledMma</code>, <code>MmaAtom</code>) will feel opaque right now. Each one maps to a level in the memory hierarchy you just saw — and each gets its own article. The name labels something you'll understand concretely before you encounter it.</p>
+
+<p>Here is the full declaration we're working toward — four <code>using</code> statements, one per abstraction layer:</p>
+
+<pre><code class="language-cpp">// Step 1 — what the inner loop does: which hardware, types, tile shape.
+//           This is where "tiling strategy" becomes a compile-time type.
+using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder&lt;
+    cutlass::arch::Sm80, cutlass::arch::OpClassTensorOp,
+    cutlass::half_t, cutlass::layout::RowMajor,    8,   // A: FP16, row-major
+    cutlass::half_t, cutlass::layout::ColumnMajor, 8,   // B: FP16, col-major
+    float,                                              // accumulator: FP32
+    cute::Shape&lt;_128,_128,_32&gt;, cute::Shape&lt;_1,_1,_1&gt;,  // CTA tile: 128×128×32
+    cutlass::gemm::collective::StageCountAuto,          // compiler picks pipeline depth
+    cutlass::gemm::collective::KernelScheduleAuto       // compiler picks best schedule
+&gt;::CollectiveOp;
+
+// Step 2 — what happens after the inner loop: scale, bias, write output.
+using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogue&lt;
+    cutlass::half_t,
+    cutlass::gemm::TagToStrideC_t&lt;cutlass::layout::RowMajor&gt;,
+    cutlass::gemm::TagToStrideC_t&lt;cutlass::layout::RowMajor&gt;,
+    cutlass::epilogue::thread::LinearCombination&lt;cutlass::half_t, 1, float, float&gt;&gt;;
+
+// Step 3 — combine into a stateless kernel type (pure structure, no data).
+using GemmKernel = cutlass::gemm::kernel::GemmUniversal&lt;
+    cute::Shape&lt;int,int,int,int&gt;,   // problem shape [M,N,K,L]
+    CollectiveMainloop,
+    CollectiveEpilogue&gt;;
+
+// Step 4 — wrap in a device adapter that holds arguments and launches the grid.
+using Gemm = cutlass::gemm::device::GemmUniversalAdapter&lt;GemmKernel&gt;;</code></pre>
+
+<p>Four layers: mainloop, epilogue, kernel, adapter. Each parameter slots into one of them. Most are opaque right now — that's what the next four articles are for.</p>
+
+<hr>
+
+<h2>Before you follow along with the code</h2>
+
+<p>Parts 3–5 each have a Colab notebook. Run the setup notebook before any of them — it verifies your GPU, fetches the CUTLASS headers, and runs the naive kernel from this part so you can see your own numbers.</p>
+
+<p><strong><a href="https://colab.research.google.com/github/Nitin-x2a/cutlass-tutorial/blob/main/setup_colab.ipynb">→ Run the setup notebook</a></strong></p>
+
+<p>All code and notebooks for this series: <strong><a href="https://github.com/Nitin-x2a/cutlass-tutorial">github.com/Nitin-x2a/cutlass-tutorial</a></strong></p>
+
+<hr>
+
+<h2>What's next</h2>
+
+<p>Each part adds one layer of understanding. By the end of Part 5 every parameter in the 4-step declaration above will be readable — not just recognizable.</p>
+<ul>
+  <li><strong>Part 2 — The mental model:</strong> How <code>CollectiveMma</code> turns the tiling loop into a composable type — and why each CUTLASS class owns exactly one level of the memory hierarchy you just saw.</li>
+  <li><strong>Part 3 — Layouts:</strong> How <code>cute::Layout</code> maps tensor coordinates to memory addresses with no guesswork. This is the foundation that makes every other CUTLASS abstraction precise rather than approximate.</li>
+  <li><strong>Part 4 — Thread value layouts:</strong> How <code>TiledMma</code> and <code>MmaAtom</code> specify which of the 32 threads in a warp owns which output value — the step that turns a tile into a concrete register assignment.</li>
+  <li><strong>Part 5 — The full kernel:</strong> Mainloop, epilogue, and pipeline assembled. <code>CollectiveBuilder</code> to kernel launch — every parameter in the declaration from Part 1, explained.</li>
+</ul>
+
+<hr>
+
+<p><em>Next: Part 2 — The mental model that makes CUTLASS click (coming soon)</em></p>
+
+<hr>
+
+<p><strong>Tags:</strong> CUTLASS, CUDA, GPU Programming, GEMM, HPC, Machine Learning, Deep Learning</p>
+
+</body>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</html>

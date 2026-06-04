@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.egg-info/
+.env
+
+# private files
+turboquant_clean.ipynb
+turboquant_demo.py
+turboquant_visual.ipynb
+PLAN.md
+article.html
